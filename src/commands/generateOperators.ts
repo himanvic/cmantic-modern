@@ -1,0 +1,535 @@
+import * as vscode from 'vscode';
+import * as cfg from '../configuration';
+import * as util from '../utility';
+import SourceDocument from '../SourceDocument';
+import CSymbol from '../CSymbol';
+import SubSymbol from '../SubSymbol';
+import { ProposedPosition, TargetLocation } from '../ProposedPosition';
+import {
+    Operand, Operator,
+    EqualOperator, NotEqualOperator,
+    LessThanOperator, GreaterThanOperator, LessThanOrEqualOperator, GreaterThanOrEqualOperator,
+    SpaceshipOperator,
+    StreamOutputOperator,
+    FormatterSpecialization
+} from '../Operator';
+import { getMatchingHeaderSource, logger } from '../extension';
+import { showMultiQuickPick, showSingleQuickPick } from '../QuickPick';
+
+
+export const title = {
+    equality: 'Generate Equality Operators',
+    relational: 'Generate Relational Operators',
+    spaceship: 'Generate Three-Way Comparison Operator (<=>)',
+    streamOutput: 'Generate Stream Output Operator',
+    formatter: 'Generate std::formatter<T> Specialization'
+};
+
+export const failure = {
+    noActiveTextEditor: 'No active text editor detected.',
+    noClassOrStruct: 'No class or struct detected.',
+    positionNotFound: 'Could not find a position for a new public member function.'
+};
+
+interface ClassContext {
+    parentClass: CSymbol;
+    classDoc: SourceDocument;
+}
+
+async function resolveClassContext(
+    parentClass?: CSymbol,
+    classDoc?: SourceDocument
+): Promise<ClassContext | undefined> {
+    if (parentClass && classDoc) {
+        return { parentClass, classDoc };
+    }
+
+    // Command was called from the command-palette
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+        logger.alertError(failure.noActiveTextEditor);
+        return;
+    }
+
+    const resolvedDoc = new SourceDocument(editor.document);
+    const symbol = await resolvedDoc.getSymbol(editor.selection.start);
+    const resolvedClass = symbol?.isClassType() && !symbol.isAnonymous() ? symbol : symbol?.firstNamedParent();
+
+    if (!resolvedClass?.isClassType()) {
+        logger.alertWarning(failure.noClassOrStruct);
+        return;
+    }
+
+    return { parentClass: resolvedClass, classDoc: resolvedDoc };
+}
+
+function sameFilePath(pathA: string, pathB: string): boolean {
+    return process.platform === 'win32'
+            ? pathA.toLowerCase() === pathB.toLowerCase()
+            : pathA === pathB;
+}
+
+export async function generateEqualityOperators(
+    parentClass?: CSymbol,
+    classDoc?: SourceDocument
+): Promise<boolean | undefined> {
+    const context = await resolveClassContext(parentClass, classDoc);
+    if (!context) {
+        return;
+    }
+    ({ parentClass, classDoc } = context);
+
+    const p_operands = promptUserForOperands(parentClass, 'Select what you would like to compare in operator==');
+
+    const equalPosition = parentClass.findPositionForNewMemberFunction(util.AccessLevel.public);
+    if (!equalPosition) {
+        logger.alertError(failure.positionNotFound);
+        return;
+    }
+
+    const operands = await p_operands;
+    if (!operands) {
+        return;
+    }
+
+    const equalOp = new EqualOperator(parentClass, operands);
+    const notEqualOp = new NotEqualOperator(parentClass);
+
+    const targets = await promptUserForDefinitionLocations(
+            parentClass, classDoc, equalPosition,
+            'Select where to place the definition of operator==',
+            'Select where to place the definition of operator!=');
+    if (!targets) {
+        return;
+    }
+
+    const notEqualPosition = new ProposedPosition(equalPosition, {
+        relativeTo: equalPosition.options.relativeTo,
+        after: true,
+        nextTo: true,
+        indent: equalPosition.options.indent
+    });
+
+    const workspaceEdit = new vscode.WorkspaceEdit();
+    await addNewOperatorToWorkspaceEdit(equalOp, equalPosition, classDoc, targets.first, workspaceEdit);
+    if (targets.second) {
+        await addNewOperatorToWorkspaceEdit(
+                notEqualOp, notEqualPosition, classDoc, targets.second, workspaceEdit, true);
+    }
+
+    return vscode.workspace.applyEdit(workspaceEdit);
+}
+
+export async function generateRelationalOperators(
+    parentClass?: CSymbol,
+    classDoc?: SourceDocument
+): Promise<boolean | undefined> {
+    const context = await resolveClassContext(parentClass, classDoc);
+    if (!context) {
+        return;
+    }
+    ({ parentClass, classDoc } = context);
+
+    const p_operands = promptUserForOperands(parentClass, 'Select what you would like to compare in operator<');
+
+    const lessThanPosition = parentClass.findPositionForNewMemberFunction(util.AccessLevel.public);
+    if (!lessThanPosition) {
+        logger.alertError(failure.positionNotFound);
+        return;
+    }
+
+    const operands = await p_operands;
+    if (!operands) {
+        return;
+    }
+
+    const lessThanOp = new LessThanOperator(parentClass, operands);
+    const secondaryOps = [
+        new GreaterThanOperator(parentClass),
+        new LessThanOrEqualOperator(parentClass),
+        new GreaterThanOrEqualOperator(parentClass)
+    ];
+
+    const targets = await promptUserForDefinitionLocations(
+            parentClass, classDoc, lessThanPosition,
+            'Select where to place the definition of operator<',
+            'Select where to place the definitions of operator>, operator<=, and operator>=');
+    if (!targets) {
+        return;
+    }
+
+    const nextPosition = new ProposedPosition(lessThanPosition, {
+        relativeTo: lessThanPosition.options.relativeTo,
+        after: true,
+        nextTo: true,
+        indent: lessThanPosition.options.indent
+    });
+
+    const workspaceEdit = new vscode.WorkspaceEdit();
+    await addNewOperatorToWorkspaceEdit(lessThanOp, lessThanPosition, classDoc, targets.first, workspaceEdit);
+    if (targets.second) {
+        for (const op of secondaryOps) {
+            await addNewOperatorToWorkspaceEdit(
+                    op, nextPosition, classDoc, targets.second, workspaceEdit, true);
+        }
+    }
+
+    return vscode.workspace.applyEdit(workspaceEdit);
+}
+
+interface SpaceshipModeItem extends vscode.QuickPickItem {
+    defaulted: boolean;
+}
+
+export async function generateSpaceshipOperator(
+    parentClass?: CSymbol,
+    classDoc?: SourceDocument
+): Promise<boolean | undefined> {
+    const context = await resolveClassContext(parentClass, classDoc);
+    if (!context) {
+        return;
+    }
+    ({ parentClass, classDoc } = context);
+
+    const declarationPos = parentClass.findPositionForNewMemberFunction(util.AccessLevel.public);
+    if (!declarationPos) {
+        logger.alertError(failure.positionNotFound);
+        return;
+    }
+
+    const modeItem = await showSingleQuickPick<SpaceshipModeItem>(
+            [
+                {
+                    label: 'Defaulted (= default)',
+                    description: 'C++20 compiler-generated member-wise comparison',
+                    defaulted: true
+                },
+                {
+                    label: 'Custom',
+                    description: 'Select specific base classes and members to compare',
+                    defaulted: false
+                }
+            ],
+            { title: 'Select how to generate operator<=>' }
+    );
+    if (!modeItem) {
+        return;
+    }
+
+    const newCompareIncludePos = getPositionForCompareInclude(classDoc, declarationPos);
+    const workspaceEdit = new vscode.WorkspaceEdit();
+
+    if (modeItem.defaulted) {
+        const spaceshipOp = new SpaceshipOperator(parentClass);
+        const inlineTarget = new TargetLocation(declarationPos, classDoc);
+        await addNewOperatorToWorkspaceEdit(spaceshipOp, declarationPos, classDoc, inlineTarget, workspaceEdit);
+    } else {
+        const operands = await promptUserForOperands(
+                parentClass, 'Select what you would like to compare in operator<=>');
+        if (!operands) {
+            return;
+        }
+
+        const spaceshipOp = new SpaceshipOperator(parentClass, operands);
+        const targets = await promptUserForDefinitionLocations(
+                parentClass, classDoc, declarationPos, 'Select where to place the definition of operator<=>');
+        if (!targets) {
+            return;
+        }
+
+        await addNewOperatorToWorkspaceEdit(spaceshipOp, declarationPos, classDoc, targets.first, workspaceEdit);
+    }
+
+    if (newCompareIncludePos) {
+        workspaceEdit.insert(classDoc.uri, newCompareIncludePos, '#include <compare>' + classDoc.endOfLine);
+    }
+
+    return vscode.workspace.applyEdit(workspaceEdit);
+}
+
+export async function generateStreamOutputOperator(
+    parentClass?: CSymbol,
+    classDoc?: SourceDocument
+): Promise<boolean | undefined> {
+    const context = await resolveClassContext(parentClass, classDoc);
+    if (!context) {
+        return;
+    }
+    ({ parentClass, classDoc } = context);
+
+    const p_operands = promptUserForOperands(parentClass, 'Select what you would like to output in operator<<');
+
+    const declarationPos = parentClass.findPositionForNewMemberFunction(util.AccessLevel.public);
+    if (!declarationPos) {
+        logger.alertError(failure.positionNotFound);
+        return;
+    }
+
+    const newOstreamIncludePos = getPositionForOstreamInclude(classDoc, declarationPos);
+
+    const operands = await p_operands;
+    if (!operands) {
+        return;
+    }
+
+    const streamOutputOp = new StreamOutputOperator(parentClass, operands);
+
+    const targets = await promptUserForDefinitionLocations(
+            parentClass, classDoc, declarationPos, 'Select where to place the definition of operator<<');
+    if (!targets) {
+        return;
+    }
+
+    const workspaceEdit = new vscode.WorkspaceEdit();
+    await addNewOperatorToWorkspaceEdit(streamOutputOp, declarationPos, classDoc, targets.first, workspaceEdit);
+    if (newOstreamIncludePos) {
+        workspaceEdit.insert(classDoc.uri, newOstreamIncludePos, '#include <ostream>' + classDoc.endOfLine);
+    }
+
+    return vscode.workspace.applyEdit(workspaceEdit);
+}
+
+export async function generateFormatter(
+    parentClass?: CSymbol,
+    classDoc?: SourceDocument
+): Promise<boolean | undefined> {
+    const context = await resolveClassContext(parentClass, classDoc);
+    if (!context) {
+        return;
+    }
+    ({ parentClass, classDoc } = context);
+
+    const operands = await promptUserForOperands(
+            parentClass, 'Select what you would like to format in std::formatter');
+    if (!operands) {
+        return;
+    }
+
+    const endifDirective = [...classDoc.headerGuardDirectives]
+        .reverse()
+        .find(directive => /^#\s*endif\b/.test(directive.text()));
+    const insertPos = endifDirective
+        ? new ProposedPosition(
+            classDoc.lineAt(Math.max(0, endifDirective.range.start.line - 1)).range.end,
+            { after: true, indent: false }
+        )
+        : new ProposedPosition(classDoc.lineAt(classDoc.lineCount - 1).range.end, {
+            after: true,
+            indent: false
+        });
+    const newFormatIncludePos = getPositionForFormatInclude(classDoc, insertPos);
+    const formatter = new FormatterSpecialization(parentClass, operands);
+    const definition = insertPos.formatTextToInsert(formatter.definition(classDoc), classDoc);
+
+    const workspaceEdit = new vscode.WorkspaceEdit();
+    workspaceEdit.insert(classDoc.uri, insertPos, definition);
+    if (newFormatIncludePos) {
+        workspaceEdit.insert(classDoc.uri, newFormatIncludePos, '#include <format>' + classDoc.endOfLine);
+    }
+
+    return vscode.workspace.applyEdit(workspaceEdit);
+}
+
+/**
+ * Returns undefined if the file already includes ostream or iostream.
+ */
+function getPositionForOstreamInclude(
+    classDoc: SourceDocument, declarationPos: vscode.Position
+): vscode.Position | undefined {
+    if (!classDoc.includedFiles.some(file => file === 'ostream' || file === 'iostream')) {
+        return classDoc.findPositionForNewInclude(declarationPos).system;
+    }
+}
+
+/**
+ * Returns undefined if the file already includes compare.
+ */
+function getPositionForCompareInclude(
+    classDoc: SourceDocument, declarationPos: vscode.Position
+): vscode.Position | undefined {
+    if (!classDoc.includedFiles.includes('compare')) {
+        return classDoc.findPositionForNewInclude(declarationPos).system;
+    }
+}
+
+/**
+ * Returns undefined if the file already includes format.
+ */
+function getPositionForFormatInclude(
+    classDoc: SourceDocument, declarationPos: vscode.Position
+): vscode.Position | undefined {
+    if (!classDoc.includedFiles.includes('format')) {
+        return classDoc.findPositionForNewInclude(declarationPos).system;
+    }
+}
+
+interface OperandItem extends vscode.QuickPickItem {
+    operand: Operand;
+}
+
+async function promptUserForOperands(parentClass: CSymbol, prompt: string): Promise<Operand[] | undefined> {
+    const operands: Operand[] = [...parentClass.baseClasses(), ...parentClass.nonStaticMemberVariables()];
+    if (operands.length === 0) {
+        return [];
+    }
+
+    const operandItems: OperandItem[] = [];
+    operands.forEach(operand => {
+        if (operand instanceof SubSymbol) {
+            operandItems.push({
+                label: '$(symbol-class) ' + operand.name,
+                description: 'Base class',
+                operand: operand,
+                picked: true
+            });
+        } else {
+            operandItems.push({
+                label: '$(symbol-field) ' + operand.name,
+                description: util.formatSignature(operand),
+                operand: operand,
+                picked: true
+            });
+        }
+    });
+
+    const selectedItems = await showMultiQuickPick(operandItems, {
+        matchOnDescription: true,
+        title: prompt
+    });
+
+    if (!selectedItems) {
+        return;
+    }
+
+    const selectedOperands: Operand[] = [];
+    selectedItems.forEach(item => selectedOperands.push(item.operand));
+
+    return selectedOperands;
+}
+
+interface DefinitionLocationItem extends vscode.QuickPickItem {
+    location: cfg.DefinitionLocation;
+}
+
+function getDefinitionLocationItems(parentClass: CSymbol, sourceDoc: SourceDocument): DefinitionLocationItem[] {
+    const items: DefinitionLocationItem[] = [
+        { label: 'Inline', location: cfg.DefinitionLocation.Inline },
+        { label: 'Current File', location: cfg.DefinitionLocation.CurrentFile }
+    ];
+
+    if (sourceDoc.isHeader() && !parentClass.hasUnspecializedTemplate()) {
+        items.push({ label: 'Source File', location: cfg.DefinitionLocation.SourceFile });
+    }
+
+    return items;
+}
+
+interface TargetLocations {
+    first: TargetLocation;
+    second?: TargetLocation;
+}
+
+async function promptUserForDefinitionLocations(
+    parentClass: CSymbol,
+    classDoc: SourceDocument,
+    declarationPos: ProposedPosition,
+    firstPrompt: string,
+    secondPrompt?: string
+): Promise<TargetLocations | undefined> {
+    const firstDefinitionItem = await showSingleQuickPick(
+            getDefinitionLocationItems(parentClass, classDoc), { title: firstPrompt });
+    if (!firstDefinitionItem) {
+        return;
+    }
+
+    const p_secondDefinitionItem = secondPrompt !== undefined
+            ? showSingleQuickPick(getDefinitionLocationItems(parentClass, classDoc), { title: secondPrompt })
+            : undefined;
+
+    const matchingUri = await getMatchingHeaderSource(classDoc.uri);
+
+    const firstTargetDoc = (firstDefinitionItem.location === cfg.DefinitionLocation.SourceFile && matchingUri)
+            ? await SourceDocument.open(matchingUri)
+            : classDoc;
+    const firstDefinitionPos = (firstDefinitionItem.location === cfg.DefinitionLocation.Inline)
+            ? declarationPos
+            : await classDoc.findSmartPositionForFunctionDefinition(declarationPos, firstTargetDoc);
+    const firstTargetLocation = new TargetLocation(firstDefinitionPos, firstTargetDoc);
+
+    const secondDefinitionItem = await p_secondDefinitionItem;
+    if (!secondDefinitionItem) {
+        return { first: firstTargetLocation };
+    }
+
+    let secondTargetLocation: TargetLocation | undefined;
+
+    if (secondDefinitionItem.location === cfg.DefinitionLocation.SourceFile && matchingUri) {
+        const secondTargetDoc = sameFilePath(firstTargetDoc.uri.fsPath, matchingUri.fsPath)
+                ? firstTargetDoc
+                : await SourceDocument.open(matchingUri);
+        const secondDefinitionPos =
+                await classDoc.findSmartPositionForFunctionDefinition(declarationPos, secondTargetDoc);
+        secondTargetLocation = new TargetLocation(secondDefinitionPos, secondTargetDoc);
+    } else {
+        const secondDefinitionPos = secondDefinitionItem.location === cfg.DefinitionLocation.Inline
+                ? declarationPos
+                : await classDoc.findSmartPositionForFunctionDefinition(declarationPos);
+        secondTargetLocation = new TargetLocation(secondDefinitionPos, classDoc);
+    }
+
+    return { first: firstTargetLocation, second: secondTargetLocation };
+}
+
+async function addNewOperatorToWorkspaceEdit(
+    newOperator: Operator,
+    declarationPos: ProposedPosition,
+    classDoc: SourceDocument,
+    target: TargetLocation,
+    workspaceEdit: vscode.WorkspaceEdit,
+    skipAccessSpecifierCheck?: boolean
+): Promise<void> {
+    if (sameFilePath(target.sourceDoc.fileName, classDoc.fileName) && target.position.isEqual(declarationPos)) {
+        const curlySeparator = (cfg.functionCurlyBraceFormat('cpp', classDoc) === cfg.CurlyBraceFormat.NewLine)
+                ? target.sourceDoc.endOfLine
+                : ' ';
+
+        let formattedInlineDefinition: string;
+        if (newOperator.isDefaulted) {
+            formattedInlineDefinition = newOperator.declaration + ';';
+        } else if (newOperator.body.includes('\n')) {
+            formattedInlineDefinition = await newOperator.definition(classDoc, declarationPos, curlySeparator);
+        } else {
+            formattedInlineDefinition = newOperator.declaration + ' { ' + newOperator.body + ' }';
+        }
+
+        if (!skipAccessSpecifierCheck
+                && !newOperator.parent.positionHasAccess(declarationPos, util.AccessLevel.public)) {
+            formattedInlineDefinition = util.accessSpecifierString(util.AccessLevel.public)
+                    + classDoc.endOfLine + formattedInlineDefinition;
+        }
+        formattedInlineDefinition = declarationPos.formatTextToInsert(formattedInlineDefinition, classDoc);
+
+        workspaceEdit.insert(classDoc.uri, declarationPos, formattedInlineDefinition);
+    } else {
+        const curlySeparator = (cfg.functionCurlyBraceFormat('cpp', target.sourceDoc) === cfg.CurlyBraceFormat.NewLine)
+                ? target.sourceDoc.endOfLine
+                : ' ';
+
+        const baseDeclaration = newOperator.isDefaulted
+                ? newOperator.declaration.replace(/\s*=\s*default$/, '')
+                : newOperator.declaration;
+        let formattedDeclaration = baseDeclaration + ';';
+        if (!skipAccessSpecifierCheck
+                && !newOperator.parent.positionHasAccess(declarationPos, util.AccessLevel.public)) {
+            formattedDeclaration = util.accessSpecifierString(util.AccessLevel.public)
+                    + classDoc.endOfLine + formattedDeclaration;
+        }
+        formattedDeclaration = declarationPos.formatTextToInsert(formattedDeclaration, classDoc);
+
+        const definition = await newOperator.definition(target.sourceDoc, target.position, curlySeparator);
+        const formattedDefinition = target.position.formatTextToInsert(definition, target.sourceDoc);
+
+        workspaceEdit.insert(classDoc.uri, declarationPos, formattedDeclaration);
+        workspaceEdit.insert(target.sourceDoc.uri, target.position, formattedDefinition);
+    }
+}

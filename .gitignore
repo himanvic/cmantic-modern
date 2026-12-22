@@ -1,0 +1,12 @@
+out/
+dist/
+node_modules/
+.vscode/
+.vscode-test/
+.test_data_dir/
+*.vsix
+*.log
+.cache/
+.ccls-cache/
+.DS_Store
+Thumbs.db
