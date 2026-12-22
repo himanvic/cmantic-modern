@@ -31,6 +31,17 @@ Modern C/C++ code generation and refactorings for VS Code & Open VSX editors —
 - **Add Import** (for C++20/23/26 module units)
 - **Switch Header/Source in Workspace**
 
+## Examples
+
+### Refactor Menu
+![Refactor Menu](media/refactor-menu.png)
+
+### Generate C++20 Three-Way Comparison (`operator<=>`)
+![Generate operator<=>](media/spaceship-operator.png)
+
+### Generate C++23 `std::formatter<T>` Specialization
+![Generate std::formatter<T>](media/formatter.png)
+
 ## Requirements
 
 Requires a C/C++ language server extension (IntelliSense) for full functionality, such as:
